@@ -1,62 +1,85 @@
 name: Deploy Connector
-
-on:
-  push:
-    branches: [main]
-    paths:
-      - 'connector/**'
-      - '.github/workflows/connector.yml'
+permissions:
+  contents: read
+'on':
   workflow_dispatch:
-
+    inputs:
+      native_run:
+        description: Successful Forgejo connector build run ID
+        type: string
+        required: true
+      web_digest:
+        description: Signed connector Function ZIP SHA-256
+        type: string
+        required: true
 env:
   AZURE_FUNCTIONAPP_NAME: forit-xero-mcp
-  AZURE_FUNCTIONAPP_PACKAGE_PATH: connector
-  NODE_VERSION: '20.x'
-
 jobs:
   build-and-deploy:
-    runs-on: ubuntu-latest
+    runs-on:
+      - self-hosted
+      - Linux
+      - X64
+      - forit-linux
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: 'npm'
-          cache-dependency-path: connector/package-lock.json
+          artifact-ids: ${{ needs.intake.outputs.artifact_id }}
+          merge-multiple: true
+      - name: Verify the exact connector ZIP
+        env:
+          WEB_DIGEST: ${{ inputs.web_digest }}
+        run: 'set -euo pipefail
 
-      - name: Install dependencies
-        run: npm ci
-        working-directory: ${{ env.AZURE_FUNCTIONAPP_PACKAGE_PATH }}
+          printf ''%s  deploy.zip\n'' "$WEB_DIGEST" | sha256sum -c
 
-      - name: Build
-        run: npm run build
-        working-directory: ${{ env.AZURE_FUNCTIONAPP_PACKAGE_PATH }}
-
-      # Guards the raw-error leak class (WO#1137 D1). A failure here must stop
-      # the deploy — that is the whole point of the step.
-      - name: Test
-        run: npm test
-        working-directory: ${{ env.AZURE_FUNCTIONAPP_PACKAGE_PATH }}
-
-      # Stamps the commit into the package so /api/health can report what the
-      # running app actually is, rather than what a working copy claims.
-      - name: Stamp build info
-        run: |
-          printf '{"commit":"%s","built_at":"%s"}\n' \
-            "$GITHUB_SHA" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > build-info.json
-          cat build-info.json
-        working-directory: ${{ env.AZURE_FUNCTIONAPP_PACKAGE_PATH }}
-
+          unzip -p deploy.zip build-info.json | jq -e --arg sha "$GITHUB_SHA" ''.commit==$sha'' >/dev/null'
       - name: Login to Azure
         uses: azure/login@v1
         with:
           creds: ${{ secrets.AZURE_CREDENTIALS }}
-
       - name: Deploy to Azure Functions
         uses: Azure/functions-action@v1
         with:
           app-name: ${{ env.AZURE_FUNCTIONAPP_NAME }}
-          package: ${{ env.AZURE_FUNCTIONAPP_PACKAGE_PATH }}
+          package: deploy.zip
+      - name: Verify the live connector version
+        run: "set -euo pipefail\nfor attempt in $(seq 1 12); do\n  if curl --silent --show-error --fail --max-time 25 https://forit-xero-mcp.azurewebsites.net/api/version |\n      jq -e --arg sha \"$GITHUB_SHA\" '.sha==$sha and .commit==$sha' >/dev/null; then\n    exit 0\n  fi\n  sleep 15\ndone\nexit 1"
+    name: Deploy packaged Xero connector
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'ForITLLC/for-Xero' && github.ref == 'refs/heads/main'
+    needs: intake
+    environment: production
+    permissions:
+      contents: read
+  intake:
+    name: Receive Forgejo release artifact
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'ForITLLC/for-Xero' && github.ref == 'refs/heads/main'
+    runs-on:
+      - self-hosted
+      - Linux
+      - X64
+      - forit-linux
+    environment: production
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    outputs:
+      artifact_id: ${{ steps.retain.outputs.artifact-id }}
+    steps:
+      - name: Verify the signed connector package
+        env:
+          NATIVE_RUN: ${{ inputs.native_run }}
+          WEB_DIGEST: ${{ inputs.web_digest }}
+          FORGEJO_READER: ${{ secrets.FORGEJO_XERO_CONNECTOR_ARTIFACT_READER }}
+        run: "set -eu\npython3 - <<'FORIT_INTAKE'\nimport hashlib\nimport json\nimport os\nfrom pathlib import Path\nimport re\nimport shutil\nimport urllib.request\nimport zipfile\n\nclass NoRedirect(urllib.request.HTTPRedirectHandler):\n    def redirect_request(self, *args, **kwargs):\n        return None\n\ndef require(condition, message):\n    if not condition:\n        raise SystemExit(message)\n\nsha, rid = os.environ[\"GITHUB_SHA\"], os.environ[\"NATIVE_RUN\"]\nrequire(re.fullmatch(r\"[a-f0-9]{40}\", sha) and re.fullmatch(r\"[1-9][0-9]{0,12}\", rid),\n        \"Invalid native run identity\")\nlimit = 512 * 1024 * 1024\nopener = urllib.request.build_opener(NoRedirect())\nbase = \"https://forit-orca.taildca4f1.ts.net/api/v1/repos/ForIT/for-Xero/actions\"\nheaders = {\"Authorization\": \"Bearer \" + os.environ[\"FORGEJO_READER\"]}\n\ndef get(path):\n    return opener.open(urllib.request.Request(base + path, headers=headers), timeout=90)\n\ndef read(path):\n    with get(path) as response:\n\
+          \        return json.loads(response.read(1024 * 1024))\n\nrun = read(\"/runs/\" + rid)\nrequire(run[\"id\"] == int(rid) and run[\"commit_sha\"] == sha and run[\"status\"] == \"success\"\n        and run[\"workflow_id\"] == \"functions-connector.yml\", \"Native run does not match release\")\nartifacts = read(\"/runs/\" + rid + \"/artifacts\")\nrequire(len(artifacts) == 1, \"Expected one native package\")\nartifact = artifacts[0]\nrequire(artifact[\"name\"] == \"appservice-package\" and artifact[\"run_id\"] == int(rid)\n        and not artifact[\"expired\"] and type(artifact[\"id\"]) is int\n        and 0 < artifact[\"size_in_bytes\"] <= limit, \"Native package metadata differs\")\nroot = Path(os.environ[\"RUNNER_TEMP\"]) / \"xero-connector-intake\"\nroot.mkdir(mode=0o700)\narchive = root / \"native.zip\"\nwith get(\"/artifacts/\" + str(artifact[\"id\"]) + \"/zip\") as response, archive.open(\"xb\") as target:\n    for chunk in iter(lambda: response.read(1024 * 1024), b\"\"):\n \
+          \       require(target.tell() + len(chunk) <= limit, \"Native ZIP exceeds limit\")\n        target.write(chunk)\nweb = root / \"deploy.zip\"\nwith zipfile.ZipFile(archive) as package:\n    require(sorted(package.namelist()) == [\"deploy.zip\", \"release-manifest.json\"]\n            and sum(entry.file_size for entry in package.infolist()) <= limit\n            and package.getinfo(\"release-manifest.json\").file_size <= 1024, \"Native ZIP entries differ\")\n    manifest = json.loads(package.read(\"release-manifest.json\"))\n    require(manifest[\"sha\"] == sha and manifest[\"run\"] == rid, \"Native package provenance differs\")\n    with package.open(\"deploy.zip\") as stream, web.open(\"xb\") as destination:\n        shutil.copyfileobj(stream, destination)\n    with web.open(\"rb\") as stream:\n        require(os.environ[\"WEB_DIGEST\"] == manifest[\"artifact_sha256\"] ==\n                hashlib.file_digest(stream, \"sha256\").hexdigest(), \"Native package checksum differs\")\n\
+          archive.unlink()\nwith zipfile.ZipFile(web) as package:\n    require(package.getinfo(\"release.json\").file_size <= 1024\n            and json.loads(package.read(\"release.json\")) == {\"sha\": sha}, \"Web package SHA differs\")\nprint(f\"Verified the deployment package from Forgejo run {rid} at {sha}\")\nFORIT_INTAKE\n"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        id: retain
+        with:
+          name: xero-connector-release
+          path: ${{ runner.temp }}/xero-connector-intake/deploy.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
