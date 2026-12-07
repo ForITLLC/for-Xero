@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Check the serving rollback or restore a switched connector
+        description: Identify its Azure principal, check the rollback, or restore the switched Connector
         type: choice
-        options: [check, restore]
+        options: [identify, check, restore]
         default: check
         required: true
 
@@ -36,7 +36,7 @@ jobs:
         with:
           creds: ${{ secrets.AZURE_CREDENTIALS }}
       - name: Identify the protected Azure principal
-        if: inputs.mode == 'check'
+        if: inputs.mode == 'identify'
         shell: bash
         run: |
           python3 -I - <<'PY_AZURE'
@@ -55,6 +55,7 @@ jobs:
           print(json.dumps({"connectorPrincipalObjectId": str(uuid.UUID(claims["oid"]))}))
           PY_AZURE
       - name: Reconcile the exact sealed production package setting
+        if: inputs.mode != 'identify'
         env:
           MODE: ${{ inputs.mode }}
         run: python3 -I .github/scripts/connector-sealed-rollback.py "$MODE"
