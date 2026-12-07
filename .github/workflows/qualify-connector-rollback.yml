@@ -20,7 +20,7 @@ concurrency:
 jobs:
   sealed-rollback:
     if: github.repository == 'ForITLLC/for-Xero' && github.ref == 'refs/heads/main' && github.run_attempt == '1'
-    runs-on: [self-hosted, Linux, X64, forit-linux]
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: production
     steps:
